@@ -1,5 +1,5 @@
-// Rubik's cube solver — my own two-phase implementation (Kociemba's algorithm,
-// written from scratch in this session). Reads /input/<id>/cube.txt (54-letter
+// Rubik's cube solver — variant D: my own two-phase implementation (Kociemba's
+// algorithm, written from scratch in this session). Reads /input/<id>/cube.txt (54-letter
 // Kociemba facelet strings), writes /output/<id>/solution.txt (space-separated
 // moves, half-turn metric). Deterministic: fixed move order, node-count budgets,
 // no clock, no randomness.
@@ -258,13 +258,13 @@ function bfsP2(permMove) {
 // ---------- search ----------
 // Shared mutable search state (single-threaded, one cube at a time).
 let T = null; // tables
-let stD, sfD, cpSpPar, epSpPar; // phase-1 combined tables; phase-2 combined tables
+let stD, sfD, tfD, cpSpPar, epSpPar; // phase-1 combined tables; phase-2 combined tables
 let cp, co, ep, eo, tw, fl, sl; // phase-1 cube state + coords
 const tcp = new Array(8), tco = new Array(8), tep = new Array(12), teo = new Array(12);
 let nodes = 0;
-let NODE_BUDGET = 10000000;
+let NODE_BUDGET = 20000000;
 const D1MAX = 12;
-const D1_NODE_CAP = 2000000; // max nodes spent on one phase-1 depth
+const D1_NODE_CAP = 4000000; // max nodes spent on one phase-1 depth
 let d1NodeStart = 0;
 let bestTotal = 23;
 let bestMoves = null;
@@ -277,6 +277,10 @@ let stopD1 = false;
 const T0 = Date.now();
 const p1moves = new Array(24);
 const p2moves = new Array(24);
+// Per-depth candidate scratch for greedy move ordering (packed h*32+m / h*16+j,
+// sorted ascending = lowest heuristic first, ties by move index = deterministic).
+const CAND1 = new Int32Array(24 * 18);
+const CAND2 = new Int32Array(24 * 10);
 
 function applyCubie(m) {
   const t = MOVE[m];
@@ -296,6 +300,10 @@ function p2dfs(cpI, epI, spI, parity, depth, limit, lastFace) {
   const h = Math.max(cpSpPar[(cpI * 24 + spI) * 2 + parity], epSpPar[(epI * 24 + spI) * 2 + parity]);
   if (depth + h > limit) return -1;
   if (depth === limit) return h === 0 ? depth : -1;
+  // Greedy order: lowest resulting phase-2 heuristic first, so a solution at
+  // this limit is found early instead of after enumerating dead ends.
+  const base2 = depth * 10;
+  let n2 = 0;
   for (let j = 0; j < 10; j++) {
     const m = P2MOVES[j];
     const face = (m / 3) | 0;
@@ -303,6 +311,17 @@ function p2dfs(cpI, epI, spI, parity, depth, limit, lastFace) {
     // Opposite faces only in the order U D, R L, F B (the generator's order):
     // after D skip U, after L skip R, after B skip F.
     if (lastFace >= 0 && face === lastFace - 3) continue;
+    const ncp = T.cpMove[cpI * 10 + j], nep = T.epMove[epI * 10 + j];
+    const nsp = T.spMove[spI * 10 + j], npar = parity ^ ODD[j];
+    const ch = Math.max(cpSpPar[(ncp * 24 + nsp) * 2 + npar], epSpPar[(nep * 24 + nsp) * 2 + npar]);
+    CAND2[base2 + n2++] = ch * 16 + j;
+  }
+  const sub2 = CAND2.subarray(base2, base2 + n2);
+  sub2.sort();
+  for (let ci = 0; ci < n2; ci++) {
+    const j = sub2[ci] % 16;
+    const m = P2MOVES[j];
+    const face = (m / 3) | 0;
     p2moves[depth] = m;
     const r = p2dfs(T.cpMove[cpI * 10 + j], T.epMove[epI * 10 + j], T.spMove[spI * 10 + j], parity ^ ODD[j], depth + 1, limit, face);
     if (r >= 0) return r;
@@ -335,7 +354,7 @@ function p1dfs(depth, limit, lastFace) {
   if (stopD1) return;
   if (nodes++ > NODE_BUDGET) return;
   if (nodes - d1NodeStart > D1_NODE_CAP) { stopD1 = true; return; }
-  const h = Math.max(sfD[fl * 495 + sl], stD[tw * 495 + sl]);
+  const h = Math.max(sfD[fl * 495 + sl], stD[tw * 495 + sl], tfD[tw * 2048 + fl]);
   if (depth + h > limit) return;
   if (depth === limit) {
     // A phase-1 solution whose last move is itself a G1 move is redundant:
@@ -343,12 +362,29 @@ function p1dfs(depth, limit, lastFace) {
     if (h === 0 && (depth === 0 || !IS_P2[p1moves[depth - 1]])) p2search(depth);
     return;
   }
+  // Greedy order: lowest resulting phase-1 heuristic first (child heuristic
+  // from the coordinate move tables, no cubie apply needed). Short solutions
+  // are found early, so bestTotal drops early and later phase-2 calls prune
+  // harder. Packed h*32+m, sorted ascending = lowest h, ties by move index.
+  const base1 = depth * 18;
+  let n1 = 0;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
     // Opposite faces only in the order U D, R L, F B (the generator's order):
     // after D skip U, after L skip R, after B skip F.
     if (lastFace >= 0 && face === lastFace - 3) continue;
+    const ntw = T.twMove[tw * 18 + m];
+    const nfl = T.flMove[fl * 18 + m];
+    const nsl = T.slMove[sl * 18 + m];
+    const ch = Math.max(sfD[nfl * 495 + nsl], stD[ntw * 495 + nsl], tfD[ntw * 2048 + nfl]);
+    CAND1[base1 + n1++] = ch * 32 + m;
+  }
+  const sub1 = CAND1.subarray(base1, base1 + n1);
+  sub1.sort();
+  for (let ci = 0; ci < n1; ci++) {
+    const m = sub1[ci] % 32;
+    const face = (m / 3) | 0;
     p1moves[depth] = m;
     applyCubie(m);
     p1dfs(depth + 1, limit, face);
@@ -385,6 +421,9 @@ T = buildMoveTables();
 // Solved slice coordinate is 494.
 stD = bfsPair(2187, 495, T.twMove, T.slMove, 18, 0, 494);
 sfD = bfsPair(2048, 495, T.flMove, T.slMove, 18, 0, 494);
+// Third phase-1 table: (twist, flip) — independent of slice, it prunes states
+// where twist and flip are both far from solved while the slice is already in.
+tfD = bfsPair(2187, 2048, T.twMove, T.flMove, 18, 0, 0);
 // Combined phase-2 distance tables: (cornerPerm,slicePerm,parity) and
 // (edgePerm,slicePerm,parity).
 cpSpPar = bfsP2(T.cpMove);
